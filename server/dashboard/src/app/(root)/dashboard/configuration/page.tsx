@@ -20,6 +20,8 @@ import { MEMORY_ENDPOINTS } from "@/utils/api-endpoints";
 import {
   buildProviderConfig,
   getEffectiveConfig,
+  getEmbeddingDims,
+  getProviderBaseUrl,
 } from "@/utils/self-hosted-config";
 import { useAuth } from "@/hooks/use-auth";
 import { useApiQuery } from "@/hooks/use-api-query";
@@ -35,8 +37,12 @@ export default function ConfigurationPage() {
   const [llmProvider, setLlmProvider] = useState("");
   const [llmModel, setLlmModel] = useState("");
   const [llmApiKey, setLlmApiKey] = useState("");
+  const [llmBaseUrl, setLlmBaseUrl] = useState("");
   const [embedderProvider, setEmbedderProvider] = useState("");
   const [embedderModel, setEmbedderModel] = useState("");
+  const [embedderApiKey, setEmbedderApiKey] = useState("");
+  const [embedderBaseUrl, setEmbedderBaseUrl] = useState("");
+  const [embeddingDims, setEmbeddingDims] = useState("");
 
   const { data: config, isLoading: isPrefilling } = useApiQuery(
     async () => {
@@ -60,12 +66,19 @@ export default function ConfigurationPage() {
     if (!config) return;
     setLlmProvider((current) => current || config.llm?.provider || "");
     setLlmModel((current) => current || config.llm?.config?.model || "");
+    setLlmBaseUrl(
+      (current) => current || getProviderBaseUrl(config.llm) || "",
+    );
     setEmbedderProvider(
       (current) => current || config.embedder?.provider || "",
     );
     setEmbedderModel(
       (current) => current || config.embedder?.config?.model || "",
     );
+    setEmbedderBaseUrl(
+      (current) => current || getProviderBaseUrl(config.embedder) || "",
+    );
+    setEmbeddingDims((current) => current || getEmbeddingDims(config) || "");
   }, [config]);
 
   const handleSave = async () => {
@@ -76,10 +89,14 @@ export default function ConfigurationPage() {
         provider: llmProvider,
         model: llmModel,
         apiKey: llmApiKey,
+        baseUrl: llmBaseUrl,
       });
       const embedder = buildProviderConfig({
         provider: embedderProvider,
         model: embedderModel,
+        apiKey: embedderApiKey,
+        baseUrl: embedderBaseUrl,
+        embeddingDims,
       });
 
       const newConfig: Record<string, unknown> = {
@@ -96,6 +113,8 @@ export default function ConfigurationPage() {
 
       await api.post(MEMORY_ENDPOINTS.CONFIGURE, newConfig);
       toast({ title: "Configuration saved", variant: "success" });
+      setLlmApiKey("");
+      setEmbedderApiKey("");
     } catch (error) {
       toast({
         title: "Failed to save configuration",
@@ -146,7 +165,7 @@ export default function ConfigurationPage() {
             <div className="space-y-1">
               <Label className="text-xs">Model</Label>
               <Input
-                placeholder="gpt-4.1-nano-2025-04-14"
+                placeholder="deepseek-v4-flash"
                 value={llmModel}
                 onChange={(e) => setLlmModel(e.target.value)}
                 disabled={!isAdmin}
@@ -157,11 +176,24 @@ export default function ConfigurationPage() {
             <Label className="text-xs">API Key</Label>
             <Input
               type="password"
-              placeholder="sk-..."
+              placeholder="Leave blank to keep existing key"
               value={llmApiKey}
               onChange={(e) => setLlmApiKey(e.target.value)}
               disabled={!isAdmin}
             />
+          </div>
+          <div className="space-y-1">
+            <Label className="text-xs">Base URL</Label>
+            <Input
+              placeholder="https://api.deepseek.com"
+              value={llmBaseUrl}
+              onChange={(e) => setLlmBaseUrl(e.target.value)}
+              disabled={!isAdmin}
+            />
+            <p className="text-xs text-onSurface-default-tertiary">
+              OpenAI/Anthropic-compatible gateway: pick the matching provider,
+              then set Base URL and Model — no extra provider install needed.
+            </p>
           </div>
         </CardContent>
       </Card>
@@ -194,12 +226,45 @@ export default function ConfigurationPage() {
             <div className="space-y-1">
               <Label className="text-xs">Model</Label>
               <Input
-                placeholder="text-embedding-3-small"
+                placeholder="text-embedding-v4"
                 value={embedderModel}
                 onChange={(e) => setEmbedderModel(e.target.value)}
                 disabled={!isAdmin}
               />
             </div>
+          </div>
+          <div className="space-y-1">
+            <Label className="text-xs">API Key</Label>
+            <Input
+              type="password"
+              placeholder="Leave blank to keep existing key"
+              value={embedderApiKey}
+              onChange={(e) => setEmbedderApiKey(e.target.value)}
+              disabled={!isAdmin}
+            />
+          </div>
+          <div className="space-y-1">
+            <Label className="text-xs">Base URL</Label>
+            <Input
+              placeholder="https://cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+              value={embedderBaseUrl}
+              onChange={(e) => setEmbedderBaseUrl(e.target.value)}
+              disabled={!isAdmin}
+            />
+          </div>
+          <div className="space-y-1">
+            <Label className="text-xs">Embedding Dimensions</Label>
+            <Input
+              placeholder="1024"
+              value={embeddingDims}
+              onChange={(e) => setEmbeddingDims(e.target.value)}
+              disabled={!isAdmin}
+            />
+            <p className="text-xs text-onSurface-default-tertiary">
+              Must match your embedding model output and pgvector collection
+              (Bailian text-embedding-v4 default: 1024). OpenAI-compatible
+              gateways: use provider openai and set Base URL + Model.
+            </p>
           </div>
         </CardContent>
       </Card>

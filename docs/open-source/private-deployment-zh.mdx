@@ -1,0 +1,620 @@
+---
+title: "私有化部署指南（CentOS 7）"
+description: "在 CentOS 7 上私有化部署 Mem0 REST Server，接入 DeepSeek LLM 与百炼 text-embedding-v4，并指导智能体（OpenClaw 等）通过 REST API 使用记忆服务。"
+icon: "server"
+---
+
+本指南面向在 **CentOS 7** 上私有化部署 Mem0 自托管栈（`server/`）。国内模型大多兼容 OpenAI / Anthropic 协议，**无需新增 provider**，只需配置 **baseUrl、model、apiKey**（LLM 与 Embedder 的 Key 分开）。
+
+默认示例配置：
+
+| 组件 | Provider（内置） | Model | Base URL |
+|------|------------------|-------|----------|
+| LLM（DeepSeek） | `openai` | `deepseek-v4-flash` | `https://api.deepseek.com` |
+| Embedder（百炼） | `openai` | `text-embedding-v4` | `https://cn-beijing.maas.aliyuncs.com/compatible-mode/v1` |
+
+<Info>
+  **适用场景**
+  - 数据与模型调用需留在内网可控环境
+  - LLM 与向量模型使用不同厂商、不同 API Key
+  - 智能体（OpenClaw、自研 Agent）通过 HTTP 读写统一记忆库
+</Info>
+
+<Warning>
+  CentOS 7 已停止维护（EOL）。生产环境建议升级到 Rocky Linux 8/9 或 AlmaLinux。若必须使用 CentOS 7，请确保 Docker CE ≥ 20.10、内核支持容器化 pgvector 镜像。
+</Warning>
+
+---
+
+## 1. 架构概览
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                     CentOS 7 宿主机                          │
+│  ┌──────────────┐  ┌──────────────┐  ┌──────────────────┐ │
+│  │ mem0 API     │  │ Dashboard    │  │ PostgreSQL       │ │
+│  │ :8888        │  │ :3000        │  │ + pgvector :8432 │ │
+│  │ FastAPI      │  │ Next.js      │  │                  │ │
+│  └──────┬───────┘  └──────────────┘  └────────▲─────────┘ │
+│         │                                        │          │
+│         │  LLM_API_KEY ──────► DeepSeek API      │          │
+│         │  EMBEDDER_API_KEY ► 百炼 MaaS API      │          │
+│         └────────────────────────────────────────┘          │
+└─────────────────────────────────────────────────────────────┘
+         ▲
+         │ X-API-Key: m0sk_...
+         │
+   OpenClaw / 自研 Agent
+```
+
+| 服务 | 端口（默认） | 说明 |
+|------|-------------|------|
+| Mem0 REST API | `8888` | `POST /memories`、`POST /search` 等 |
+| Dashboard | `3000` | 管理界面、API Key、配置、审计日志 |
+| PostgreSQL | `8432` | pgvector 向量存储 + 应用元数据 |
+
+---
+
+## 2. 前置条件
+
+- **硬件**：建议 4 核 CPU、8 GB 内存、50 GB 磁盘（含 Docker 镜像与 Postgres 数据）
+- **网络**：服务器需能访问 DeepSeek API 与百炼 MaaS 端点（出网 HTTPS）
+- **端口**：规划开放或内网访问 `8888`（API）、`3000`（Dashboard）；`8432` 建议仅内网
+- **密钥**：DeepSeek API Key、百炼 API Key（占位后自行替换）
+
+---
+
+## 3. CentOS 7 环境准备
+
+### 3.1 安装 Docker CE
+
+```bash
+# 卸载旧版本
+sudo yum remove -y docker docker-client docker-client-latest docker-common \
+  docker-latest docker-latest-logrotate docker-logrotate docker-engine
+
+# 安装依赖
+sudo yum install -y yum-utils device-mapper-persistent-data lvm2
+
+# 添加 Docker 官方源（CentOS 7）
+sudo yum-config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo
+
+# 安装 Docker CE 与 Compose 插件
+sudo yum install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+
+# 启动并设置开机自启
+sudo systemctl enable --now docker
+
+# 将当前用户加入 docker 组（可选，需重新登录）
+sudo usermod -aG docker $USER
+```
+
+验证：
+
+```bash
+docker --version
+docker compose version
+docker info
+```
+
+### 3.2 防火墙（按需）
+
+```bash
+# 仅内网访问时可跳过；需外网访问 Dashboard/API 时：
+sudo firewall-cmd --permanent --add-port=8888/tcp
+sudo firewall-cmd --permanent --add-port=3000/tcp
+sudo firewall-cmd --reload
+```
+
+### 3.3 安装 Git
+
+```bash
+sudo yum install -y git
+```
+
+---
+
+## 4. 获取代码与配置
+
+```bash
+git clone https://github.com/mem0ai/mem0.git
+cd mem0/server
+cp .env.example .env
+```
+
+编辑 `.env`，至少填写以下项（Key 请替换为真实值）：
+
+```bash
+# LLM - DeepSeek（OpenAI 兼容：provider 选 openai，改 baseUrl/model/key）
+LLM_PROVIDER=openai
+LLM_MODEL=deepseek-v4-flash
+LLM_API_KEY=your-deepseek-api-key
+LLM_BASE_URL=https://api.deepseek.com
+
+# Embedder - 百炼 OpenAI 兼容模式
+EMBEDDER_PROVIDER=openai
+EMBEDDER_MODEL=text-embedding-v4
+EMBEDDER_API_KEY=your-bailian-api-key
+EMBEDDER_BASE_URL=https://cn-beijing.maas.aliyuncs.com/compatible-mode/v1
+EMBEDDER_EMBEDDING_DIMS=1024
+
+# 基础设施（必填）
+POSTGRES_PASSWORD=your-strong-postgres-password
+JWT_SECRET=your-long-random-jwt-secret
+DASHBOARD_URL=http://YOUR_SERVER_IP:3000
+
+# 生产建议关闭遥测
+MEM0_TELEMETRY=false
+AUTH_DISABLED=false
+```
+
+<Tip>
+  `JWT_SECRET` 生成方法见下方 [§4.1](#41-生成-jwt_secret)。
+
+  百炼 MaaS URL 可能需替换为 `{WorkspaceId}.cn-beijing.maas.aliyuncs.com` 形式，以控制台显示为准。
+
+  `EMBEDDER_EMBEDDING_DIMS=1024` 必须与百炼 `text-embedding-v4` 输出维度及 pgvector 表维度一致。
+</Tip>
+
+### 4.1 生成 JWT_SECRET
+
+`JWT_SECRET` 用于签发和校验 Dashboard 登录的 JWT（access token / refresh token）。当 `AUTH_DISABLED=false`（生产默认）时**必须配置**。
+
+| 项 | 说明 |
+|----|------|
+| 作用 | 保护 Dashboard 登录会话；与 `X-API-Key`（智能体调用）无关 |
+| 未配置后果 | 容器启动失败：`JWT_SECRET is required`；或 `/auth/*` 返回 500 |
+| 强度要求 | 足够长的随机字符串（建议 ≥ 48 字节熵），勿用弱密码或文档占位符 |
+| 生产注意 | 部署后不要随意更换（会使已登录会话失效）；勿与 `ADMIN_API_KEY`、`LLM_API_KEY` 混用 |
+
+**CentOS 7 / Linux 生成：**
+
+```bash
+# 方式一：OpenSSL（CentOS 7 通常已安装）
+openssl rand -base64 48
+
+# 方式二：Python 3
+python3 -c "import secrets; print(secrets.token_urlsafe(48))"
+```
+
+将输出粘贴到 `.env` 的 `JWT_SECRET=` 后面，例如：
+
+```bash
+JWT_SECRET=AbCdEf1234567890...your-random-output...
+```
+
+**在 `server/` 目录一键追加（新建 `.env` 时）：**
+
+```bash
+cd server
+cp .env.example .env
+echo "JWT_SECRET=$(openssl rand -base64 48)" >> .env
+# 若 .env 已有 JWT_SECRET= 占位行，请手动编辑替换，勿重复追加
+```
+
+**Windows 本地调试（参考）：**
+
+```powershell
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+```
+
+---
+
+## 5. 启动与验证
+
+### 5.1 生产部署（推荐）
+
+```bash
+cd mem0/server
+docker compose -f docker-compose.prod.yaml up -d --build
+```
+
+查看日志：
+
+```bash
+docker compose -f docker-compose.prod.yaml logs -f mem0
+```
+
+### 5.2 开发/调试
+
+```bash
+cd mem0/server
+make up
+```
+
+### 5.3 初始化管理员与 API Key
+
+**方式 A：浏览器向导**
+
+1. 打开 `http://YOUR_SERVER_IP:3000`
+2. 完成注册向导；在 Provider 步骤可分别填写 LLM Key 与 Embedder Key
+3. 生成首个 `m0sk_...` API Key（仅显示一次，请妥善保存）
+
+**方式 B：命令行**
+
+```bash
+cd mem0/server
+# 确保 .env 中 LLM_API_KEY、EMBEDDER_API_KEY、JWT_SECRET、POSTGRES_PASSWORD 已设置
+make bootstrap EMAIL=admin@company.com PASSWORD='strong-password' NAME='Admin'
+```
+
+### 5.4 健康检查
+
+```bash
+# API 文档
+curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8888/docs
+
+# Dashboard
+curl -s -o /dev/null -w "%{http_code}\n" http://localhost:3000/api/health
+
+# 写入测试（将 m0sk_xxx 替换为真实 Key）
+curl -X POST http://localhost:8888/memories \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: m0sk_xxx" \
+  -d '{"messages":[{"role":"user","content":"我喜欢川菜"}],"user_id":"alice"}'
+
+# 检索测试
+curl -X POST http://localhost:8888/search \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: m0sk_xxx" \
+  -d '{"query":"饮食偏好","user_id":"alice","limit":5}'
+```
+
+---
+
+## 6. Provider 配置说明
+
+### 6.1 配置原则：baseUrl + model + apiKey
+
+Mem0 Server 内置 LLM provider：`openai`、`anthropic`、`gemini`；内置 Embedder：`openai`、`gemini`。
+
+**国内 OpenAI 兼容模型**（DeepSeek、百炼 Embedding 等）：选择 `openai` provider，通过环境变量或 Dashboard 设置：
+
+- `*_BASE_URL` — 厂商 API 端点
+- `*_MODEL` — 模型名称
+- `*_API_KEY` — 专用密钥（`LLM_API_KEY` 与 `EMBEDDER_API_KEY` 分离）
+
+**Anthropic 兼容 LLM**（部分国内 Claude 网关）：
+
+```bash
+LLM_PROVIDER=anthropic
+LLM_MODEL=<模型名>
+LLM_BASE_URL=<Anthropic 兼容端点>
+LLM_API_KEY=...
+```
+
+无需为 DeepSeek、百炼等单独扩展 `BUNDLED_*_PROVIDERS`。
+
+### 6.2 环境变量对照表
+
+| 变量 | 说明 |
+|------|------|
+| `LLM_PROVIDER` | LLM 提供商名称 |
+| `LLM_MODEL` | LLM 模型名 |
+| `LLM_API_KEY` | LLM 专用 API Key |
+| `LLM_BASE_URL` | LLM API 端点 |
+| `EMBEDDER_PROVIDER` | 向量模型提供商 |
+| `EMBEDDER_MODEL` | 向量模型名 |
+| `EMBEDDER_API_KEY` | 向量模型专用 API Key（可与 LLM 不同） |
+| `EMBEDDER_BASE_URL` | 向量 API 端点 |
+| `EMBEDDER_EMBEDDING_DIMS` | 向量维度（百炼 v4 默认 1024） |
+| `OPENAI_API_KEY` | 遗留 fallback；未设置 `LLM_API_KEY`/`EMBEDDER_API_KEY` 时使用 |
+
+### 6.3 Dashboard 运行时修改
+
+登录 Dashboard → **Configuration**：
+
+- LLM：Provider、Model、API Key、Base URL
+- Embedder：Provider、Model、**独立** API Key、Base URL、Embedding Dimensions
+
+修改会持久化到数据库，重启后仍生效。
+
+### 6.4 切换官方 OpenAI / 其他网关示例
+
+**切换到 OpenAI LLM + OpenAI Embedding：**
+
+```bash
+LLM_PROVIDER=openai
+LLM_MODEL=gpt-4.1-nano-2025-04-14
+LLM_API_KEY=sk-...
+# 删除或注释 LLM_BASE_URL
+
+EMBEDDER_PROVIDER=openai
+EMBEDDER_MODEL=text-embedding-3-small
+EMBEDDER_API_KEY=sk-...
+# EMBEDDER_EMBEDDING_DIMS=1536  # OpenAI small 默认 1536
+```
+
+<Warning>
+  切换 `EMBEDDER_EMBEDDING_DIMS` 后，已有 pgvector 集合维度可能不匹配。需清空 `memories` 相关数据或重建 Postgres 卷（`docker compose down -v`，**会删除所有记忆**）。
+</Warning>
+
+---
+
+## 7. API 调用示例
+
+<Warning>
+  **OSS Server 不使用 `/v1/` 前缀。** 私有化 API 为 `POST /memories`，不是 `POST /v1/memories/`。Mem0 Cloud 的 Platform API 路径不适用。
+</Warning>
+
+### 7.1 认证方式
+
+| 方式 | Header | 适用场景 |
+|------|--------|----------|
+| Per-user API Key | `X-API-Key: m0sk_...` | 智能体、自动化脚本（推荐） |
+| JWT | `Authorization: Bearer <token>` | Dashboard 登录后调用 |
+| Legacy | `X-API-Key: <ADMIN_API_KEY>` | 旧版兼容 |
+
+### 7.2 常用端点
+
+| 操作 | 方法 | 路径 |
+|------|------|------|
+| 写入记忆 | `POST` | `/memories` |
+| 检索记忆 | `POST` | `/search` |
+| 列出记忆 | `GET` | `/memories?user_id=...` |
+| 获取单条 | `GET` | `/memories/{id}` |
+| 更新 | `PUT` | `/memories/{id}` |
+| 删除 | `DELETE` | `/memories/{id}` |
+| 查看配置 | `GET` | `/configure` |
+
+完整说明见 [REST API 参考](/open-source/features/rest-api)。
+
+---
+
+## 8. 智能体接入指南
+
+私有化部署完成后，智能体通过 **`http://<host>:8888`** 的 REST API 读写记忆。
+
+### 8.1 通用接入四步
+
+1. **获取 API Key** — Dashboard「API Keys」或 `make bootstrap` 输出
+2. **确认 Base URL** — 例：`http://192.168.1.100:8888`
+3. **选择 `user_id`** — 每个用户/会话使用稳定唯一 ID
+4. **调用接口** — 对话前 `POST /search`，对话后 `POST /memories`
+
+### 8.2 接入方式对照
+
+| 接入方式 | 适用私有化 Server | 说明 |
+|----------|-------------------|------|
+| REST API `POST /memories`、`POST /search` | **是（推荐）** | `X-API-Key` 鉴权 |
+| OpenClaw `platform` 模式 | **否** | 连接 Mem0 Cloud `/v1/` API |
+| OpenClaw `open-source` 模式 | **部分** | 进程内嵌 SDK，不经 server API |
+| mem0-plugin MCP（Cursor/Claude） | **否（默认）** | 默认连 `mcp.mem0.ai` |
+
+### 8.3 OpenClaw 接入
+
+#### 方案 A：HTTP 调用私有化 Server（推荐）
+
+`@mem0/openclaw-mem0` 插件**没有**内置连接 `:8888` REST Server 的模式。推荐通过环境变量 + 自定义 Skill/HTTP 工具调用 Mem0 API。
+
+**1. 设置环境变量**（在运行 OpenClaw 的机器上）：
+
+```bash
+export MEM0_SERVER_URL=http://192.168.1.100:8888
+export MEM0_API_KEY=m0sk_your_key_here
+export MEM0_USER_ID=alice
+```
+
+**2. 对话前检索、对话后写入（curl 示例）：**
+
+```bash
+# 检索相关记忆
+curl -s -X POST "$MEM0_SERVER_URL/search" \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: $MEM0_API_KEY" \
+  -d "{\"query\":\"用户偏好\",\"user_id\":\"$MEM0_USER_ID\",\"limit\":5}"
+
+# 写入新记忆
+curl -s -X POST "$MEM0_SERVER_URL/memories" \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: $MEM0_API_KEY" \
+  -d "{\"messages\":[{\"role\":\"user\",\"content\":\"用户喜欢川菜\"}],\"user_id\":\"$MEM0_USER_ID\"}"
+```
+
+**3. OpenClaw Skill 模板（`SKILL.md` 片段）：**
+
+```markdown
+## Mem0 私有化记忆
+
+在回答用户之前：
+1. 使用 HTTP POST 调用 `{MEM0_SERVER_URL}/search`，body: `{"query":"<用户问题>","user_id":"{MEM0_USER_ID}","limit":5}`
+2. Header: `X-API-Key: {MEM0_API_KEY}`
+3. 将返回的相关记忆注入上下文
+
+在对话产生有价值的新事实后：
+1. 使用 HTTP POST 调用 `{MEM0_SERVER_URL}/memories`
+2. body: `{"messages":[{"role":"user","content":"<事实>"}],"user_id":"{MEM0_USER_ID}"}`
+```
+
+<Warning>
+  不要使用 `openclaw mem0 init` 的 **platform 模式**（会连接 Mem0 Cloud）。`baseUrl` 配置也不能指向 `:8888` server，因为路径格式不兼容。
+</Warning>
+
+#### 方案 B：OpenClaw OSS 模式共享 pgvector（备选）
+
+若需 OpenClaw 内置 Triage/Recall/Dream 技能，可使用 OSS 模式并连接**同一 Postgres**：
+
+```bash
+openclaw plugins install @mem0/openclaw-mem0
+openclaw mem0 init --mode open-source \
+  --oss-llm deepseek --oss-llm-url https://api.deepseek.com \
+  --oss-embedder openai --oss-embedder-url https://cn-beijing.maas.aliyuncs.com/compatible-mode/v1 \
+  --oss-vector pgvector --oss-vector-host <server-ip> --oss-vector-port 8432 \
+  --oss-vector-user postgres --oss-vector-password <password>
+```
+
+注意：
+
+- `collection_name` 需与 server 的 `POSTGRES_COLLECTION_NAME`（默认 `memories`）一致
+- 向量维度必须为 **1024**
+- **缺点**：不经 server 鉴权，Dashboard Requests 审计看不到 OpenClaw 直接写入的记录
+
+### 8.4 自研 Python Agent
+
+```python
+import httpx
+
+class Mem0ServerClient:
+    def __init__(self, base_url: str, api_key: str):
+        self.base_url = base_url.rstrip("/")
+        self.headers = {"X-API-Key": api_key, "Content-Type": "application/json"}
+
+    def add(self, content: str, user_id: str) -> dict:
+        payload = {
+            "messages": [{"role": "user", "content": content}],
+            "user_id": user_id,
+        }
+        r = httpx.post(f"{self.base_url}/memories", json=payload, headers=self.headers, timeout=60)
+        r.raise_for_status()
+        return r.json()
+
+    def search(self, query: str, user_id: str, limit: int = 5) -> dict:
+        payload = {"query": query, "user_id": user_id, "limit": limit}
+        r = httpx.post(f"{self.base_url}/search", json=payload, headers=self.headers, timeout=60)
+        r.raise_for_status()
+        return r.json()
+
+
+client = Mem0ServerClient("http://192.168.1.100:8888", "m0sk_xxx")
+client.add("用户偏好使用 Python 开发", user_id="alice")
+print(client.search("编程语言", user_id="alice"))
+```
+
+### 8.5 自研 Node.js Agent
+
+```typescript
+const MEM0_URL = process.env.MEM0_SERVER_URL ?? "http://localhost:8888";
+const API_KEY = process.env.MEM0_API_KEY!;
+
+async function addMemory(content: string, userId: string) {
+  const res = await fetch(`${MEM0_URL}/memories`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-API-Key": API_KEY,
+    },
+    body: JSON.stringify({
+      messages: [{ role: "user", content }],
+      user_id: userId,
+    }),
+  });
+  if (!res.ok) throw new Error(await res.text());
+  return res.json();
+}
+
+async function searchMemories(query: string, userId: string, limit = 5) {
+  const res = await fetch(`${MEM0_URL}/search`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-API-Key": API_KEY,
+    },
+    body: JSON.stringify({ query, user_id: userId, limit }),
+  });
+  if (!res.ok) throw new Error(await res.text());
+  return res.json();
+}
+```
+
+### 8.6 接入验证清单
+
+- [ ] 从智能体所在机器 `curl` server `/memories` 返回 200
+- [ ] Dashboard「Requests」页可见调用记录（方案 A）
+- [ ] 同一 `user_id` 写入后，`POST /search` 能检索到
+- [ ] 未带 `X-API-Key` 时返回 401
+
+---
+
+## 9. 生产加固
+
+### 9.1 JWT 与 API Key
+
+- `JWT_SECRET` 使用 48+ 字节随机值（生成方法见 [§4.1](#41-生成-jwt_secret)）
+- 为每个智能体/应用签发独立 API Key，便于吊销
+- 切勿设置 `AUTH_DISABLED=true`
+
+### 9.2 Nginx 反向代理（示例）
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name mem0.example.com;
+
+    ssl_certificate     /etc/nginx/ssl/mem0.crt;
+    ssl_certificate_key /etc/nginx/ssl/mem0.key;
+
+    location / {
+        proxy_pass http://127.0.0.1:8888;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+    }
+}
+
+server {
+    listen 443 ssl;
+    server_name mem0-dashboard.example.com;
+
+    ssl_certificate     /etc/nginx/ssl/mem0.crt;
+    ssl_certificate_key /etc/nginx/ssl/mem0.key;
+
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_set_header Host $host;
+    }
+}
+```
+
+同时将 `.env` 中 `DASHBOARD_URL` 改为实际 Dashboard 外网地址。
+
+### 9.3 日志清理
+
+```bash
+# 手动清理
+cd mem0/server
+make prune-logs
+
+# cron 示例（每天凌晨 3 点，保留 30 天）
+0 3 * * * cd /path/to/mem0/server && docker compose -f docker-compose.prod.yaml exec -T mem0 python scripts/prune_request_logs.py
+```
+
+### 9.4 关闭遥测
+
+```bash
+MEM0_TELEMETRY=false
+```
+
+---
+
+## 10. 故障排查
+
+| 现象 | 可能原因 | 处理 |
+|------|----------|------|
+| `401 Unauthorized` | 未带 `X-API-Key` 或 Key 无效 | 检查 Header；Dashboard 重新签发 Key |
+| 向量写入失败 / 维度错误 | pgvector 1536 维 vs 百炼 1024 维 | 设置 `EMBEDDER_EMBEDDING_DIMS=1024` 并重建数据 |
+| DeepSeek 调用失败 | Key 无效或模型名错误 | 确认 `LLM_MODEL=deepseek-v4-flash` 在账户可用 |
+| 百炼 Embedding 失败 | URL 或 Key 错误 | 确认 MaaS 兼容 URL 与 API Key 地域匹配 |
+| 智能体 404 | 误用 `/v1/memories` | 改用 `POST /memories`（无 `/v1/` 前缀） |
+| Docker 启动失败 | CentOS 7 内核过旧 | 升级内核或迁移至 Rocky/AlmaLinux |
+| Postgres 无法启动 | 未设置 `POSTGRES_PASSWORD` | 在 `.env` 中填写 |
+| Postgres init：`cannot execute: required file not found` | `init-db.sh` 为 CRLF 换行 | `dos2unix init-db.sh`，再 `docker compose down -v` 后重启 |
+| Dashboard：`exec entrypoint.sh: no such file or directory` | `entrypoint.sh` 为 CRLF 换行 | `dos2unix dashboard/entrypoint.sh`，`build --no-cache mem0-dashboard` 后重启 |
+
+---
+
+## 11. 扩展内置 Provider 之外的能力
+
+若需使用 Mem0 SDK 支持但镜像未打包的 provider（如本地 `ollama`），才需要：
+
+1. 在 `server/requirements.txt` 添加对应 Python 包
+2. 在 `server/main.py` 扩展 `BUNDLED_LLM_PROVIDERS` 或 `BUNDLED_EMBEDDER_PROVIDERS`
+3. 重建镜像
+
+OpenAI / Anthropic 兼容的国内网关**不需要**此步骤。
+
+---
+
+## 相关文档
+
+- [Self-Hosted Setup（英文）](/open-source/setup)
+- [REST API 参考](/open-source/features/rest-api)
+- [OpenClaw 集成](/integrations/openclaw)

@@ -2,6 +2,8 @@
 
 Mem0 ships a self-hosted FastAPI server plus a local dashboard. It is secure by default, supports dashboard login and API keys, and exposes OpenAPI docs at `/docs`.
 
+> **中文私有化部署（CentOS 7 + DeepSeek + 百炼）**：详见 [私有化部署指南](../docs/open-source/private-deployment-zh.mdx)。
+
 > **Upgrading?** The Postgres image changed from the archived `ankane/pgvector:v0.5.1`
 > to the official `pgvector/pgvector:pg17`, and `POSTGRES_PASSWORD` is now a required
 > env var. If you have an existing install, see
@@ -17,8 +19,19 @@ Copy the example env file and set a Postgres password (required):
 ```bash
 cd server
 cp .env.example .env
-# Edit .env — at minimum set POSTGRES_PASSWORD and OPENAI_API_KEY
+# Edit .env — at minimum set POSTGRES_PASSWORD, JWT_SECRET, and provider keys
+# Generate JWT_SECRET: openssl rand -base64 48 (see docs/open-source/private-deployment-zh.mdx §4.1)
+# See LLM_* / EMBEDDER_* vars for DeepSeek + Bailian (separate API keys)
 ```
+
+Production deployment on Linux (no hot reload):
+
+```bash
+cd server
+docker compose -f docker-compose.prod.yaml up -d --build
+```
+
+> **Shell scripts on Linux:** `.sh` files must use LF line endings. If you copy the repo from Windows without Git, run `find . -name "*.sh" -exec dos2unix {} \;` before `docker compose up`, or clone with `git clone` so `.gitattributes` normalizes line endings. CRLF breaks `init-db.sh` and `dashboard/entrypoint.sh` in containers (see [私有化部署指南 §10](../docs/open-source/private-deployment-zh.mdx)).
 
 ### Agent-first
 

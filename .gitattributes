@@ -1,0 +1,5 @@
+# Normalize line endings for cross-platform (Windows dev → Linux deploy)
+* text=auto eol=lf
+
+# Shell scripts must use LF — CRLF breaks shebang in Linux containers
+*.sh text eol=lf

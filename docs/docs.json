@@ -158,6 +158,7 @@
                     "pages": [
                       "open-source/overview",
                       "open-source/setup",
+                      "open-source/private-deployment-zh",
                       "vibecoding",
                       "open-source/python-quickstart",
                       "open-source/node-quickstart"

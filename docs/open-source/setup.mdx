@@ -128,6 +128,12 @@ The shipped container bundles the Python packages for:
 - **LLMs** — `openai`, `anthropic`, `gemini`
 - **Embedders** — `openai`, `gemini`
 
+Domestic or third-party models that speak **OpenAI-compatible** or **Anthropic-compatible** HTTP APIs do not need a new provider — set `LLM_PROVIDER` / `EMBEDDER_PROVIDER` to the matching built-in name, then configure `*_BASE_URL`, `*_MODEL`, and `*_API_KEY`.
+
+LLM and embedder API keys can be configured separately via `LLM_API_KEY` and `EMBEDDER_API_KEY` in `.env`, or through the Dashboard Configuration page. Example: DeepSeek LLM uses `LLM_PROVIDER=openai` with `LLM_BASE_URL=https://api.deepseek.com`; Alibaba Bailian `text-embedding-v4` uses `EMBEDDER_PROVIDER=openai` with `EMBEDDER_BASE_URL` pointing at the OpenAI-compatible endpoint.
+
+For a full CentOS 7 private deployment guide (DeepSeek + Bailian, Chinese), see [Private Deployment Guide (CentOS 7)](/open-source/private-deployment-zh).
+
 The Configuration page and `POST /configure` only accept providers from these lists. Anything else returns a 400 up front instead of failing at the first memory write.
 
 **To add another provider**, for example to run embeddings locally with `sentence-transformers`:

@@ -27,6 +27,8 @@ import {
 import {
   buildProviderConfig,
   getEffectiveConfig,
+  getEmbeddingDims,
+  getProviderBaseUrl,
 } from "@/utils/self-hosted-config";
 import { isValidEmail } from "@/lib/validators";
 
@@ -78,14 +80,22 @@ export default function SetupPage() {
   const [llmProvider, setLlmProvider] = useState("");
   const [llmModel, setLlmModel] = useState("");
   const [llmApiKey, setLlmApiKey] = useState("");
+  const [llmBaseUrl, setLlmBaseUrl] = useState("");
   const [embedderProvider, setEmbedderProvider] = useState("");
   const [embedderModel, setEmbedderModel] = useState("");
+  const [embedderApiKey, setEmbedderApiKey] = useState("");
+  const [embedderBaseUrl, setEmbedderBaseUrl] = useState("");
+  const [embeddingDims, setEmbeddingDims] = useState("");
   const [serverHasLlmKey, setServerHasLlmKey] = useState(false);
+  const [serverHasEmbedderKey, setServerHasEmbedderKey] = useState(false);
   const [providers, setProviders] = useState<BundledProviders | null>(null);
   const [initialLlmProvider, setInitialLlmProvider] = useState("");
   const [initialLlmModel, setInitialLlmModel] = useState("");
+  const [initialLlmBaseUrl, setInitialLlmBaseUrl] = useState("");
   const [initialEmbedderProvider, setInitialEmbedderProvider] = useState("");
   const [initialEmbedderModel, setInitialEmbedderModel] = useState("");
+  const [initialEmbedderBaseUrl, setInitialEmbedderBaseUrl] = useState("");
+  const [initialEmbeddingDims, setInitialEmbeddingDims] = useState("");
 
   const [apiKey, setApiKey] = useState("");
   const [keyLabel, setKeyLabel] = useState("");
@@ -123,18 +133,28 @@ export default function SetupPage() {
 
         const llmProv = config?.llm?.provider || "";
         const llmMod = config?.llm?.config?.model || "";
+        const llmUrl = getProviderBaseUrl(config?.llm) || "";
         const embProv = config?.embedder?.provider || "";
         const embMod = config?.embedder?.config?.model || "";
+        const embUrl = getProviderBaseUrl(config?.embedder) || "";
+        const dims = getEmbeddingDims(config) || "";
 
         setLlmProvider(llmProv);
         setLlmModel(llmMod);
+        setLlmBaseUrl(llmUrl);
         setEmbedderProvider(embProv);
         setEmbedderModel(embMod);
+        setEmbedderBaseUrl(embUrl);
+        setEmbeddingDims(dims);
         setInitialLlmProvider(llmProv);
         setInitialLlmModel(llmMod);
+        setInitialLlmBaseUrl(llmUrl);
         setInitialEmbedderProvider(embProv);
         setInitialEmbedderModel(embMod);
+        setInitialEmbedderBaseUrl(embUrl);
+        setInitialEmbeddingDims(dims);
         setServerHasLlmKey(!!config?.llm?.config?.api_key);
+        setServerHasEmbedderKey(!!config?.embedder?.config?.api_key);
         setProviders(providersRes.data);
       } catch (err) {
         if (active) {
@@ -191,10 +211,14 @@ export default function SetupPage() {
 
     const dirty =
       !!llmApiKey ||
+      !!embedderApiKey ||
       llmProvider !== initialLlmProvider ||
       llmModel !== initialLlmModel ||
+      llmBaseUrl !== initialLlmBaseUrl ||
       embedderProvider !== initialEmbedderProvider ||
-      embedderModel !== initialEmbedderModel;
+      embedderModel !== initialEmbedderModel ||
+      embedderBaseUrl !== initialEmbedderBaseUrl ||
+      embeddingDims !== initialEmbeddingDims;
 
     if (!dirty) {
       setStep(2);
@@ -207,12 +231,14 @@ export default function SetupPage() {
         provider: llmProvider,
         model: llmModel,
         apiKey: llmApiKey,
+        baseUrl: llmBaseUrl,
       });
       const embedder = buildProviderConfig({
         provider: embedderProvider,
         model: embedderModel,
-        apiKey:
-          llmApiKey && embedderProvider === llmProvider ? llmApiKey : undefined,
+        apiKey: embedderApiKey,
+        baseUrl: embedderBaseUrl,
+        embeddingDims,
       });
 
       const payload: Record<string, unknown> = { version: "v1.1" };
@@ -221,11 +247,16 @@ export default function SetupPage() {
 
       await api.post(MEMORY_ENDPOINTS.CONFIGURE, payload);
       if (llmApiKey) setServerHasLlmKey(true);
+      if (embedderApiKey) setServerHasEmbedderKey(true);
       setLlmApiKey("");
+      setEmbedderApiKey("");
       setInitialLlmProvider(llmProvider);
       setInitialLlmModel(llmModel);
+      setInitialLlmBaseUrl(llmBaseUrl);
       setInitialEmbedderProvider(embedderProvider);
       setInitialEmbedderModel(embedderModel);
+      setInitialEmbedderBaseUrl(embedderBaseUrl);
+      setInitialEmbeddingDims(embeddingDims);
       setStep(2);
     } catch (err) {
       setError(getErrorMessage(err, "Failed to save configuration"));
@@ -409,7 +440,16 @@ export default function SetupPage() {
                     <p className="text-xs text-onSurface-default-tertiary">
                       No LLM provider API key is configured on the server. Paste
                       one below to continue — it will be saved to the server and
-                      used for all memory operations.
+                      used for memory extraction.
+                    </p>
+                  </div>
+                )}
+                {!serverHasEmbedderKey && (
+                  <div className="rounded-md border border-memBorder-primary bg-surface-default-secondary p-3">
+                    <p className="text-xs text-onSurface-default-tertiary">
+                      No embedder API key is configured on the server. Paste
+                      one below — it can differ from the LLM key (e.g. DeepSeek
+                      + Bailian).
                     </p>
                   </div>
                 )}
@@ -461,7 +501,22 @@ export default function SetupPage() {
                     className="font-mono text-sm"
                   />
                   <p className="text-xs text-onSurface-default-tertiary">
-                    Also used for the embedder when it shares the same provider.
+                    Used for LLM-based memory extraction only.
+                  </p>
+                </div>
+
+                <div className="space-y-1">
+                  <Label htmlFor="setup-llm-base-url">LLM Base URL</Label>
+                  <Input
+                    id="setup-llm-base-url"
+                    value={llmBaseUrl}
+                    onChange={(e) => setLlmBaseUrl(e.target.value)}
+                    placeholder="https://api.deepseek.com"
+                    className="font-mono text-sm"
+                  />
+                  <p className="text-xs text-onSurface-default-tertiary">
+                    OpenAI/Anthropic-compatible gateway: pick the matching
+                    provider, then set Base URL and Model.
                   </p>
                 </div>
 
@@ -499,6 +554,50 @@ export default function SetupPage() {
                   </div>
                 </div>
 
+                <div className="space-y-1">
+                  <Label htmlFor="setup-embedder-api-key">Embedder API Key</Label>
+                  <Input
+                    id="setup-embedder-api-key"
+                    type="password"
+                    value={embedderApiKey}
+                    onChange={(e) => setEmbedderApiKey(e.target.value)}
+                    placeholder={
+                      serverHasEmbedderKey
+                        ? "Leave blank to keep existing key"
+                        : "sk-..."
+                    }
+                    className="font-mono text-sm"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <Label htmlFor="setup-embedder-base-url">
+                    Embedder Base URL
+                  </Label>
+                  <Input
+                    id="setup-embedder-base-url"
+                    value={embedderBaseUrl}
+                    onChange={(e) => setEmbedderBaseUrl(e.target.value)}
+                    placeholder="https://cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+                    className="font-mono text-sm"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <Label htmlFor="setup-embedding-dims">Embedding Dimensions</Label>
+                  <Input
+                    id="setup-embedding-dims"
+                    value={embeddingDims}
+                    onChange={(e) => setEmbeddingDims(e.target.value)}
+                    placeholder="1024"
+                    className="font-mono text-sm"
+                  />
+                  <p className="text-xs text-onSurface-default-tertiary">
+                    OpenAI-compatible embedders: use provider openai, set Base
+                    URL, Model, and dimensions (Bailian v4 default: 1024).
+                  </p>
+                </div>
+
                 <p className="text-xs text-onSurface-default-tertiary">
                   Need another provider? Install its Python package and rebuild
                   the image. See{" "}
@@ -519,7 +618,8 @@ export default function SetupPage() {
                     isLoading ||
                     !llmProvider ||
                     !embedderProvider ||
-                    (!serverHasLlmKey && !llmApiKey)
+                    (!serverHasLlmKey && !llmApiKey) ||
+                    (!serverHasEmbedderKey && !embedderApiKey)
                   }
                   className="w-full"
                 >
